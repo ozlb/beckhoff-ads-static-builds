@@ -30,12 +30,30 @@ jobs:
         run: |
           cmake -S upstream -B build -G 'Visual Studio 17 2022' -A x64 `
             -DSTANDALONE_ONLY=ON -DBUILD_SHARED_LIBS=OFF -DWITH_EXAMPLES=OFF -DWITH_TESTS=OFF `
-            '-DCMAKE_MSVC_runtime=Release /MT; Debug /MTd_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>'
+            '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>'
           if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
           foreach ($config in @('Release', 'Debug')) {
             cmake --build build --config $config --target AdsLib --parallel
             if ($LASTEXITCODE -ne 0) { throw "Build failed: $config" }
           }
+      - name: Verify static MSVC runtime in both archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $dumpbin = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | Select-Object -First 1
+          if (!$dumpbin) { throw 'dumpbin.exe not found' }
+          foreach ($config in @('Release', 'Debug')) {
+            $directives = & $dumpbin /nologo /directives "build/AdsLib/$config/AdsLib.lib" | Out-String
+            if ($LASTEXITCODE -ne 0) { throw "Cannot inspect $config archive" }
+            $expected = if ($config -eq 'Debug') { 'MTd_StaticDebug' } else { 'MT_StaticRelease' }
+            $actual = [regex]::Matches($directives, 'RuntimeLibrary=([^"\s]+)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+            if (!$actual -or @($actual).Count -ne 1 -or $actual -ne $expected) {
+              throw "Incorrect $config runtime: $($actual -join ', '); expected $expected"
+            }
+            Write-Output "Verified $config runtime: $expected"
+          }
+
       - name: Package static libraries and headers
         shell: pwsh
         env:
