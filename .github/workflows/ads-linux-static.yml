@@ -8,6 +8,11 @@ on:
         default: master
         required: true
         type: string
+      apply_fixes:
+        description: Apply the fixes in patches/*.patch (see patches/README.md)
+        default: true
+        required: true
+        type: boolean
 
 permissions:
   contents: read
@@ -25,6 +30,31 @@ jobs:
           path: upstream
           persist-credentials: false
 
+      - name: Check out patches
+        if: ${{ inputs.apply_fixes }}
+        uses: actions/checkout@v6
+        with:
+          path: self
+          sparse-checkout: patches
+          persist-credentials: false
+
+      - name: Apply AdsLib fixes
+        if: ${{ inputs.apply_fixes }}
+        env:
+          ADS_REQUESTED_REF: ${{ inputs.ads_ref }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patches = @(Get-ChildItem -LiteralPath self/patches -File -Filter '*.patch' | Sort-Object Name)
+          if (!$patches) { throw 'No patches found in patches/' }
+          foreach ($patch in $patches) {
+            git -C upstream apply --check $patch.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Patch does not apply to ads_ref '$env:ADS_REQUESTED_REF': $($patch.Name)" }
+            git -C upstream apply $patch.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Patch failed: $($patch.Name)" }
+            Write-Output "Applied $($patch.Name)"
+          }
+
       - name: Configure and build Release and Debug static libraries
         shell: pwsh
         run: |
@@ -41,6 +71,7 @@ jobs:
         shell: pwsh
         env:
           ADS_REQUESTED_REF: ${{ inputs.ads_ref }}
+          ADS_APPLY_FIXES: ${{ inputs.apply_fixes }}
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force package/lib, package/debug/lib, package/include/ads | Out-Null
@@ -54,12 +85,21 @@ jobs:
             Copy-Item -LiteralPath $_.FullName -Destination $destination
           }
           Copy-Item -LiteralPath upstream/LICENSE -Destination package/
+          $fixes = 'none'
+          if ($env:ADS_APPLY_FIXES -eq 'true') {
+            New-Item -ItemType Directory -Force package/patches | Out-Null
+            Copy-Item -Path self/patches/* -Destination package/patches/
+            $fixes = (Get-ChildItem -LiteralPath self/patches -File -Filter '*.patch' | Sort-Object Name | ForEach-Object {
+              "$($_.Name) sha256:$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower())"
+            }) -join '; '
+          }
           $revision = git -C upstream rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve upstream revision' }
           @(
             'repository=https://github.com/Beckhoff/ADS'
             "requested_ref=$env:ADS_REQUESTED_REF"
             "commit=$revision"
+            "fixes=$fixes"
             'variant=standalone; static; no TwinCAT router DLL'
             'architecture=x64; configurations=Release,Debug'
             'runtime=system C/C++; pthread; position-independent archive'
@@ -70,6 +110,6 @@ jobs:
       - name: Upload static library package
         uses: actions/upload-artifact@v6
         with:
-          name: beckhoff-ads-x64-linux-static
+          name: beckhoff-ads-x64-linux-static${{ inputs.apply_fixes && '-fixed' || '' }}
           path: package/
           if-no-files-found: error
