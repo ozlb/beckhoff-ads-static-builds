@@ -1,0 +1,131 @@
+diff --git a/AdsLib/AmsConnection.h b/AdsLib/AmsConnection.h
+index ec0d54c..87d6d24 100644
+--- a/AdsLib/AmsConnection.h
++++ b/AdsLib/AmsConnection.h
+@@ -86,12 +86,22 @@ struct AmsConnection {
+      */
+ 	bool IsConnectedTo(const struct addrinfo *targetAddresses) const;
+ 
++	/**
++	 * False once the receiver thread has ended (connection closed or broken).
++	 * A dead connection is never reused: AmsRouter::AddRoute() replaces it.
++	 */
++	bool IsAlive() const
++	{
++		return alive;
++	}
++
+     private:
+ 	friend struct AmsRouter;
+ 	Router &router;
+ 	TcpSocket socket;
+ 	std::thread receiver;
+ 	std::atomic<size_t> refCount;
++	std::atomic<bool> alive{ true };
+ 	std::atomic<uint32_t> invokeId;
+ 	std::array<AmsResponse, Router::NUM_PORTS_MAX> queue;
+ 
+diff --git a/AdsLib/AmsRouter.h b/AdsLib/AmsRouter.h
+index 37da047..a3e6825 100644
+--- a/AdsLib/AmsRouter.h
++++ b/AdsLib/AmsRouter.h
+@@ -7,6 +7,7 @@
+ 
+ #include "AmsConnection.h"
+ #include <unordered_set>
++#include <vector>
+ 
+ struct AmsRouter : Router {
+ 	AmsRouter(AmsNetId netId = AmsNetId{});
+@@ -41,6 +42,8 @@ struct AmsRouter : Router {
+ 	AwaitConnectionAttempts(const AmsNetId &ams,
+ 				std::unique_lock<std::recursive_mutex> &lock);
+ 	void DeleteIfLastConnection(const AmsConnection *conn);
++	void MoveDeadRoutes(AmsConnection *to, const struct addrinfo *hostAddresses,
++			    std::vector<const AmsConnection *> &dead);
+ 
+ 	std::array<AmsPort, NUM_PORTS_MAX> ports;
+ };
+diff --git a/AdsLib/standalone/AmsConnection.cpp b/AdsLib/standalone/AmsConnection.cpp
+index ebc1fc9..9c02b11 100644
+--- a/AdsLib/standalone/AmsConnection.cpp
++++ b/AdsLib/standalone/AmsConnection.cpp
+@@ -346,6 +346,7 @@ void AmsConnection::TryRecv()
+ 	} catch (const std::runtime_error &e) {
+ 		LOG_INFO(e.what());
+ 	}
++	alive = false;
+ }
+ 
+ void AmsConnection::Recv()
+diff --git a/AdsLib/standalone/AmsRouter.cpp b/AdsLib/standalone/AmsRouter.cpp
+index 52d62c9..c492347 100644
+--- a/AdsLib/standalone/AmsRouter.cpp
++++ b/AdsLib/standalone/AmsRouter.cpp
+@@ -7,6 +7,7 @@
+ #include "Log.h"
+ 
+ #include <algorithm>
++#include <vector>
+ 
+ AmsRouter::AmsRouter(AmsNetId netId)
+ 	: localAddr(netId)
+@@ -26,6 +27,30 @@ long AmsRouter::AddRoute(AmsNetId ams, const IpV4 &ip)
+ 	return AddRoute(ams, std::string(inet_ntoa(addr)));
+ }
+ 
++/**
++ * Routes still pointing to a dead connection to the same address (several
++ * AdsDevice objects for one target, or a device whose connection broke) move
++ * to the live connection 'to' with their reference counts. The dead
++ * connection is then destroyed: its receiver thread has already ended.
++ * Called with the router mutex held.
++ */
++void AmsRouter::MoveDeadRoutes(AmsConnection *const to,
++			       const struct addrinfo *const hostAddresses,
++			       std::vector<const AmsConnection *> &dead)
++{
++	for (auto &route : mapping) {
++		AmsConnection *const old = route.second;
++		if (old == to || old->IsAlive() || !old->IsConnectedTo(hostAddresses)) {
++			continue;
++		}
++		if (std::find(dead.begin(), dead.end(), old) == dead.end()) {
++			to->refCount += old->refCount.exchange(0);
++			dead.push_back(old);
++		}
++		route.second = to;
++	}
++}
++
+ long AmsRouter::AddRoute(AmsNetId ams, const std::string &host)
+ {
+ 	/**
+@@ -50,9 +75,14 @@ long AmsRouter::AddRoute(AmsNetId ams, const std::string &host)
+ 	}
+ 
+ 	for (const auto &conn : connections) {
+-		if (conn->IsConnectedTo(hostAddresses.get())) {
++		if (conn->IsAlive() && conn->IsConnectedTo(hostAddresses.get())) {
++			std::vector<const AmsConnection *> dead;
++			MoveDeadRoutes(conn.get(), hostAddresses.get(), dead);
+ 			conn->refCount++;
+ 			mapping[ams] = conn.get();
++			for (const auto old : dead) {
++				DeleteIfLastConnection(old);
++			}
+ 			return 0;
+ 		}
+ 	}
+@@ -69,6 +99,11 @@ long AmsRouter::AddRoute(AmsNetId ams, const std::string &host)
+ 
+ 		auto conn = connections.emplace(std::move(new_connection));
+ 		if (conn.second) {
++			std::vector<const AmsConnection *> dead;
++			MoveDeadRoutes(conn.first->get(), hostAddresses.get(), dead);
++			for (const auto old : dead) {
++				DeleteIfLastConnection(old);
++			}
+ 			/** in case no local AmsNetId was set previously, we derive one */
+ 			if (!localAddr) {
+ 				localAddr =

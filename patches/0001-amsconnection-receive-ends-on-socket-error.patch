@@ -1,0 +1,28 @@
+diff --git a/AdsLib/standalone/AmsConnection.cpp b/AdsLib/standalone/AmsConnection.cpp
+index 71ae967..ebc1fc9 100644
+--- a/AdsLib/standalone/AmsConnection.cpp
++++ b/AdsLib/standalone/AmsConnection.cpp
+@@ -6,6 +6,8 @@
+ #include "AmsConnection.h"
+ #include "Log.h"
+ 
++#include <stdexcept>
++
+ AmsResponse::AmsResponse()
+ 	: request(nullptr)
+ 	, wasWritten(false)
+@@ -208,6 +210,14 @@ void AmsConnection::Receive(void *buffer, size_t bytesToRead,
+ 	auto pos = reinterpret_cast<uint8_t *>(buffer);
+ 	while (bytesToRead) {
+ 		const size_t bytesRead = socket.read(pos, bytesToRead, timeout);
++		if (!bytesRead) {
++			/* Socket::read() returns 0 for socket errors it does not treat as
++			 * "closed" (e.g. WSAECONNRESET after a target restart, WSAETIMEDOUT
++			 * after a network loss). Retrying would loop forever: the receiver
++			 * thread never ends and ~AmsConnection() hangs in receiver.join()
++			 * while AmsRouter::DelRoute() holds the router mutex. */
++			throw std::runtime_error("connection lost: socket read failed");
++		}
+ 		bytesToRead -= bytesRead;
+ 		pos += bytesRead;
+ 	}
