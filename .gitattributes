@@ -1,0 +1,2 @@
+# Patches must keep the upstream LF line endings byte for byte
+*.patch -text
