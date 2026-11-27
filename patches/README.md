@@ -48,3 +48,92 @@ Local Windows Release validation: all nine transport tests passed, including the
 
 The header changes (`AmsConnection.h`, `AmsRouter.h`) are part of the artifact; use the headers of the same
 build as the archive.
+
+
+Problem and reproduction
+
+This change addresses failures in the standalone router, investigated against Beckhoff/ADS commit 24e598a113edfdc0d34414bfefb847930d94cb87.
+
+Two AdsDevice instances connect to the same target address and AMS Net ID, using runtime ports 851 and 852. They share one TCP connection.
+
+After that connection fails, requests may return errors or time out, recreating one device may reuse the failed connection, and application shutdown may hang while destroying the connection.
+
+The failures can be reproduced without a PLC using a loopback ADS peer:
+
+1. Connect both devices and successfully read their state.
+2. Inject a TCP reset, orderly closure, silent connection, or reset during a response.
+3. Recreate one device while the other still holds its route.
+4. Check recovery, pending-request completion and process shutdown.
+
+1. Stop the receiver when a TCP read makes no progress
+
+Socket::read() returns zero for some socket errors. AmsConnection::Receive() previously retried without reducing bytesToRead, allowing an endless receive loop.
+
+The connection destructor shuts down the socket and joins the receiver. If the receiver never finishes, destruction can block while the router mutex is held, preventing other router operations.
+
+The patch throws when a TCP receive returns zero. The existing receiver exception handler then terminates the receive loop.
+
+This change is confined to AmsConnection::Receive(). It does not change Socket::read() or its UDP discovery/routing users.
+
+2. Complete a claimed response when receiving its body fails
+
+There is a separate hang when the connection breaks after receiving the AMS header but before completing the response body.
+
+GetPending() has already consumed the response’s invoke ID. Consequently, AmsResponse::Wait() waits for the receiver to finish processing the response. If the receiver exits without notifying it, that wait can remain blocked.
+
+The patch catches runtime socket failures in ReceiveFrame(), marks the connection unusable, notifies the claimed response with ADSERR_CLIENT_SYNCRESINVALID, and rethrows to terminate reception.
+
+Other requests that have not been claimed by the receiver retain their existing timeout behavior.
+
+3. Retain connection ownership for active requests
+
+Replacing a route must not destroy connection storage still used by another request.
+
+GetConnection() previously returned a raw pointer after releasing the router lock. A request could then be waiting on an AmsResponse owned by that connection.
+
+The patch makes the router hold shared connection ownership and return an owning reference to callers. An active request retains its original connection until the call finishes.
+
+The existing route reference count remains responsible for device registrations. Shared ownership separately protects the connection’s memory lifetime.
+
+Existing requests are not transferred or replayed: they finish on the old connection, or return an error/timeout. Subsequent requests use the replacement route.
+
+4. Avoid reusing failed or unresponsive connections during explicit reconnect
+
+Matching the target address alone is insufficient to decide whether a connection should be reused.
+
+The patch excludes connections whose receiver has ended. It also records request timeouts so an open-but-silent connection can be replaced when a device explicitly reconnects. A successful request clears that timeout marker.
+
+When a replacement is established, routes referencing the old connection move to it with their existing route reference counts. Active calls can still retain the old connection safely.
+
+A timeout itself does not shut down the shared transport, initiate an automatic reconnect, or replay an operation.
+
+Validation
+
+Testing used Windows x64, MSVC Release with /MT, and a read-only loopback ADS peer.
+
+| Scenario | Unpatched baseline | Revised patches |
+|---|---|---|
+| Idle connection | Pass | Pass |
+| Fragmented valid responses | Pass | Pass |
+| 851 times out while 852 remains healthy | Pass | Pass |
+| Orderly closure followed by reconnect | Fail | Pass |
+| TCP reset followed by reconnect | Fail | Pass |
+| Open but silent connection | Fail | Pass |
+| Reset during a response body | Hang | Pass |
+| Reconnect with another request pending | Fail | Pass |
+| Healthy delayed request completes during reconnect | Not in initial baseline | Pass |
+
+The baseline mid-response test reached its eight-second watchdog with approximately 7.56 seconds of process CPU time.
+
+All nine cases passed against the rebuilt package. Thirty additional failure/concurrency cases passed against the locally built revised archive.
+
+Scope and review points
+
+- No automatic operation replay, including writes.
+- No detached threads or forced process exit.
+- No application changes are required for these fixes.
+- The public ADS operations and wire format are unchanged.
+- Internal router headers change and must match the rebuilt library.
+- The timeout marker expresses suitability for reuse, not definitive TCP failure; this recovery policy deserves explicit maintainer review.
+- Linux, real TwinCAT restart/network tests, notification recovery and sanitizer validation have not been completed.
+
